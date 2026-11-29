@@ -44,8 +44,31 @@ the previous `00-create-lxc.sh` + `00-create-lxc-swarm.sh` +
 | `--swarm` | Prepares the LXC swarm-ready (host kernel modules, `/dev/net/tun`, sysctls, `swarm-ready` tag) |
 | `--init-swarm` | Initializes a new Swarm cluster (implies `--docker` + `--swarm`) |
 | `--join-swarm --manager-ip <IP> --token <TOKEN> [--as-manager]` | Joins an existing cluster (implies `--docker` + `--swarm`) |
+| `--app <name>` | Deploys an app after creation (repeatable). Supported apps: `alloy` |
 
 `--init-swarm` and `--join-swarm` are mutually exclusive.
+
+### Deployable apps (`--app`)
+
+| App | Description | Variables |
+|---|---|---|
+| `alloy` (v3) | Grafana Alloy log collector: collects the host's Docker and journald logs and pushes them to Loki (`host`/`module`/`role` labels). docker-compose mode when Docker is present, Debian package + systemd otherwise. | `LOKI_URL` (required), `MODULE`, `ROLE`, `ALLOY_HOSTNAME` (default `lxc<CTID>`), `STRICT_CHECKS` |
+| `alloy-metrics` (v3) | Grafana Alloy metrics collector: host metrics (node exporter) and Docker container metrics (cadvisor), pushed via remote_write to Prometheus/Mimir (`host`/`module`/`role` labels). Without Docker: node exporter only (package + systemd). | `PROM_URL` (required), `MODULE`, `ROLE`, `ALLOY_HOSTNAME` (default `lxc<CTID>`), `STRICT_CHECKS` |
+| `periphery` | Komodo Periphery agent (deployments driven by a Komodo Core). Connects out to the Core, no inbound port. Requires Docker (`--docker`). | `KOMODO_ADDRESS` (required), `KOMODO_SERVER_NAME` (default `lxc<CTID>`), `KOMODO_ONBOARDING_KEY`, `STRICT_CHECKS` |
+
+Apps deploy **in series**, in `--app` flag order.
+Missing variables are **prompted interactively** at launch (required
+endpoints, labels, Komodo Server name with suggested defaults); in
+non-interactive mode (pipeline/manifest), a missing required variable
+fails the script before anything is created:
+
+```bash
+LOKI_URL=http://192.168.10.116:3100/loki/api/v1/push \
+PROM_URL=http://192.168.10.116:9090/api/v1/write \
+KOMODO_ADDRESS=https://komodo.example.org \
+MODULE=agflow ROLE=worker \
+  ./create-lxc.sh 206 ag-node --docker --app alloy --app alloy-metrics --app periphery
+```
 
 ### Auto behaviors
 
@@ -65,9 +88,9 @@ the previous `00-create-lxc.sh` + `00-create-lxc-swarm.sh` +
   `live-restore=true` (incompatible with Swarm) when `AUTO_FIX=1`
   (default).
 - **JSON output** — single aggregated final block:
-  `{"status", "exit_code", "machine":{...}, "docker":{...}, "swarm":{...}}`.
+  `{"status", "exit_code", "machine":{...}, "docker":{...}, "swarm":{...}, "apps":[...]}`.
   `docker` block present only with `--docker`, `swarm` block only with
-  `--init-swarm`/`--join-swarm`.
+  `--init-swarm`/`--join-swarm`, `apps` block only with `--app`.
 
 ### Generated artifacts
 
@@ -99,6 +122,15 @@ the previous `00-create-lxc.sh` + `00-create-lxc-swarm.sh` +
 | `FORCE` | `0` | reset Swarm before re-init (**destructive**) |
 | `FORCE_LEAVE` | `no` | leave current Swarm before joining |
 | `AUTO_FIX` | `1` | auto-fix live-restore=true |
+| `LOKI_URL` | — | Loki endpoint (required with `--app alloy`) |
+| `PROM_URL` | — | remote_write endpoint (required with `--app alloy-metrics`) |
+| `KOMODO_ADDRESS` | — | Komodo Core address (required with `--app periphery`) |
+| `KOMODO_SERVER_NAME` | `lxc<CTID>` | Komodo Server name (`--app periphery`) |
+| `KOMODO_ONBOARDING_KEY` | *(empty)* | Komodo onboarding key (`--app periphery`) |
+| `MODULE` | *(empty)* | `module` label on logs (`--app alloy`) |
+| `ROLE` | *(empty)* | `role` label on logs (`--app alloy`) |
+| `ALLOY_HOSTNAME` | `lxc<CTID>` | `host` label on logs (`--app alloy`) |
+| `STRICT_CHECKS` | `0` | if `1`, fail when Loki is unreachable (`--app alloy`) |
 
 ### Prerequisites (creation)
 
