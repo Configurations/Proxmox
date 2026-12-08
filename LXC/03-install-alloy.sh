@@ -13,6 +13,8 @@
 #   HOSTNAME  - identifiant du LXC (label `host`), ex : lxc201
 #
 # Variables optionnelles :
+#   MODULE=...          - label `module` attache aux logs (ex : agflow). Defaut : none
+#   ROLE=...            - label `role` attache aux logs (ex : manager). Defaut : none
 #   STRICT_CHECKS=1     - echec si Loki injoignable (defaut : 0, juste warning)
 #   ALLOY_SRC_DIR=...   - dossier source des fichiers (defaut : /tmp/alloy-agent)
 #   ALLOY_DST_DIR=...   - dossier d'installation (defaut : /opt/alloy-agent)
@@ -31,6 +33,8 @@ APT_OPTS=(-o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef)
 
 LOKI_URL="${LOKI_URL:-}"
 HOSTNAME_LABEL="${HOSTNAME:-$(hostname)}"
+MODULE="${MODULE:-}"
+ROLE="${ROLE:-}"
 ALLOY_SRC_DIR="${ALLOY_SRC_DIR:-/tmp/alloy-agent}"
 ALLOY_DST_DIR="${ALLOY_DST_DIR:-/opt/alloy-agent}"
 STRICT_CHECKS="${STRICT_CHECKS:-0}"
@@ -39,6 +43,8 @@ echo "==========================================="
 echo "  Installation Grafana Alloy"
 echo "==========================================="
 echo "  HOSTNAME     : ${HOSTNAME_LABEL}"
+echo "  MODULE       : ${MODULE:-none}"
+echo "  ROLE         : ${ROLE:-none}"
 echo "  LOKI_URL     : ${LOKI_URL}"
 echo "  Source dir   : ${ALLOY_SRC_DIR}"
 echo "  Target dir   : ${ALLOY_DST_DIR}"
@@ -126,6 +132,8 @@ if [ "${HAS_DOCKER}" -eq 1 ]; then
     cat > "${ALLOY_DST_DIR}/.env" << EOF
 LOKI_URL=${LOKI_URL}
 HOSTNAME=${HOSTNAME_LABEL}
+MODULE=${MODULE}
+ROLE=${ROLE}
 EOF
     echo "  -> ${ALLOY_DST_DIR}/.env"
 
@@ -212,17 +220,31 @@ else
 
     echo "[3/5] Ecriture config et environment..."
     cp "${ALLOY_SRC_DIR}/config-journald-only.alloy" /etc/alloy/config.alloy
+
     # L'unit systemd du paquet Debian attend CONFIG_FILE et CUSTOM_ARGS.
-    # Sans CONFIG_FILE, `alloy run` echoue ("accepts 1 arg(s), received 0").
-    cat > /etc/default/alloy << EOF
-CONFIG_FILE="/etc/alloy/config.alloy"
-CUSTOM_ARGS=""
-RESTART_ON_UPGRADE=true
-LOKI_URL=${LOKI_URL}
-HOSTNAME=${HOSTNAME_LABEL}
-EOF
+    # CONFIG_FILE pointe sur le DOSSIER /etc/alloy : Alloy charge tous les
+    # fichiers *.alloy, ce qui permet la coexistence avec l'agent metriques
+    # (04-install-alloy-metrics.sh ecrit /etc/alloy/metrics.alloy).
+    # Mise a jour idempotente : on ne remplace que nos clefs pour ne pas
+    # ecraser celles de l'agent metriques (PROM_URL, ...).
+    ensure_default_var() {
+        local key="$1" val="$2"
+        touch /etc/default/alloy
+        if grep -q "^${key}=" /etc/default/alloy; then
+            sed -i "s|^${key}=.*|${key}=${val}|" /etc/default/alloy
+        else
+            echo "${key}=${val}" >> /etc/default/alloy
+        fi
+    }
+    ensure_default_var CONFIG_FILE '"/etc/alloy"'
+    ensure_default_var CUSTOM_ARGS '""'
+    ensure_default_var RESTART_ON_UPGRADE "true"
+    ensure_default_var LOKI_URL "${LOKI_URL}"
+    ensure_default_var HOSTNAME "${HOSTNAME_LABEL}"
+    ensure_default_var MODULE "${MODULE}"
+    ensure_default_var ROLE "${ROLE}"
     echo "  -> /etc/alloy/config.alloy"
-    echo "  -> /etc/default/alloy"
+    echo "  -> /etc/default/alloy (CONFIG_FILE=/etc/alloy)"
 
     echo "[4/5] Demarrage service alloy..."
     systemctl daemon-reload
@@ -263,4 +285,4 @@ echo ""
 echo "==========================================="
 echo "  Alloy installe et demarre"
 echo "==========================================="
-echo "{\"status\":\"ok\",\"hostname\":\"${HOSTNAME_LABEL}\",\"loki_url\":\"${LOKI_URL}\",\"loki_reachable\":${LOKI_OK},\"strict_checks\":${STRICT_CHECKS},\"mode\":\"$([ ${HAS_DOCKER} -eq 1 ] && echo docker || echo systemd)\"}"
+echo "{\"status\":\"ok\",\"hostname\":\"${HOSTNAME_LABEL}\",\"module\":\"${MODULE}\",\"role\":\"${ROLE}\",\"loki_url\":\"${LOKI_URL}\",\"loki_reachable\":${LOKI_OK},\"strict_checks\":${STRICT_CHECKS},\"mode\":\"$([ ${HAS_DOCKER} -eq 1 ] && echo docker || echo systemd)\"}"

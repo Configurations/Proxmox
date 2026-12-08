@@ -21,6 +21,32 @@
 #       --manager-ip <IP>     IP du manager (obligatoire avec --join-swarm)
 #       --token <TOKEN>       Token de join (obligatoire avec --join-swarm)
 #       --as-manager          Rejoindre comme manager (defaut : worker)
+#   --app <nom>               Deploie une app dans le LXC apres creation
+#                             (repetable). Apps supportees :
+#                             - alloy (v3) : collecteur de logs Grafana Alloy.
+#                               Collecte les logs Docker et journald du host et
+#                               les pousse vers Loki. Variables : LOKI_URL
+#                               (requis), MODULE, ROLE, ALLOY_HOSTNAME.
+#                               Fonctionne avec ou sans --docker (mode compose
+#                               si Docker present, sinon paquet + systemd).
+#                             - alloy-metrics (v3) : collecteur de metriques
+#                               Grafana Alloy. Collecte les metriques du host
+#                               (node exporter) et des containers Docker
+#                               (cadvisor) et les pousse en remote_write vers
+#                               Prometheus/Mimir. Variables : PROM_URL (requis),
+#                               MODULE, ROLE, ALLOY_HOSTNAME. Sans Docker :
+#                               node exporter seul (paquet + systemd).
+#                             - periphery : agent Komodo Periphery (deploiement
+#                               pilote par un Core Komodo). Se connecte en
+#                               sortie vers le Core, aucun port a exposer.
+#                               Variables : KOMODO_ADDRESS (requis),
+#                               KOMODO_SERVER_NAME, KOMODO_ONBOARDING_KEY.
+#                               Requiert Docker (--docker).
+#                             Les apps se deploient EN SERIE, dans l'ordre des
+#                             flags --app. Les parametres requis non fournis en
+#                             variables d'environnement sont DEMANDES
+#                             INTERACTIVEMENT au lancement (si TTY) ; sans TTY,
+#                             echec immediat avant toute creation.
 #
 # --init-swarm et --join-swarm sont mutuellement exclusifs.
 # Sans aucun flag : LXC nu, aucune optimisation Docker/Swarm.
@@ -35,6 +61,10 @@
 #   ./create-lxc.sh 203 ag-worker --join-swarm --manager-ip 192.168.10.115 \
 #                                 --token SWMTKN-1-xxx
 #   STORAGE=extended-lvm DISK_SIZE=50 ./create-lxc.sh 204 ag-data --init-swarm
+#   LOKI_URL=http://192.168.10.116:3100/loki/api/v1/push \
+#     MODULE=agflow ROLE=worker ./create-lxc.sh 205 ag-app --docker --app alloy
+#   LOKI_URL=... PROM_URL=... KOMODO_ADDRESS=https://komodo.example.org \
+#     ./create-lxc.sh 206 ag-node --docker --app alloy --app alloy-metrics --app periphery
 #
 # Variables d'environnement :
 #   STORAGE=auto          Selection auto du storage (defaut)
@@ -57,6 +87,16 @@
 #   AUTO_FIX=1                       Correction auto live-restore
 #   TOKEN_DIR=...                    Dossier des tokens Swarm
 #   MIN_FREE_MB=1024                 Espace min dans le LXC (Docker)
+#   LOKI_URL=...                     Endpoint Loki (requis avec --app alloy)
+#   PROM_URL=...                     Endpoint remote_write (requis avec --app alloy-metrics)
+#   KOMODO_ADDRESS=...               Adresse du Core Komodo (requis avec --app periphery)
+#   KOMODO_SERVER_NAME=...           Nom du Server Komodo (defaut : lxc<CTID>)
+#   KOMODO_ONBOARDING_KEY=...        Clef d'onboarding Komodo (optionnel, cree le Server)
+#   MODULE=...                       Label `module` des logs (--app alloy)
+#   ROLE=...                         Label `role` des logs (--app alloy)
+#   ALLOY_HOSTNAME=...               Label `host` des logs (defaut : lxc<CTID>)
+#   STRICT_CHECKS=0                  Si 1, echec si Loki injoignable (--app alloy)
+#   REPO_RAW_URL=...                 URL raw du repo (fichiers app si pas en local)
 #
 # Pre-requis (creation) : un template Ubuntu dans le storage local.
 #   pveam update
@@ -89,6 +129,35 @@ fail() {
     echo "  ECHEC : $1"
     [ -n "${2:-}" ] && echo "${2}" | sed 's/^/    /'
     exit 1
+}
+
+# Demande interactivement la valeur d'une variable si elle est vide.
+# En mode non interactif (pas de TTY), echoue si la variable est requise.
+# $1 = nom de la variable, $2 = libelle affiche, $3 = defaut (vide = aucun),
+# $4 = 1 si requis, 0 si optionnel
+prompt_var() {
+    local var_name="$1" label="$2" default="$3" required="$4" value
+    [ -n "${!var_name}" ] && return 0
+    if [ ! -t 0 ]; then
+        if [ "${required}" -eq 1 ]; then
+            fail "${var_name} est requis" \
+                 "Mode non interactif : passez ${var_name}=... en variable d'environnement (${label})"
+        fi
+        return 0
+    fi
+    while :; do
+        if [ -n "${default}" ]; then
+            read -r -p "    ${label} [${default}] : " value
+            value="${value:-${default}}"
+        else
+            read -r -p "    ${label} : " value
+        fi
+        if [ -n "${value}" ] || [ "${required}" -eq 0 ]; then
+            break
+        fi
+        echo "    -> valeur requise."
+    done
+    printf -v "${var_name}" '%s' "${value}"
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -128,6 +197,19 @@ AUTO_FIX="${AUTO_FIX:-1}"
 LISTEN_ADDR_JOIN="${LISTEN_ADDR:-0.0.0.0:2377}"
 FORCE_LEAVE="${FORCE_LEAVE:-no}"
 
+# Apps deployables (--app)
+SUPPORTED_APPS="alloy alloy-metrics periphery"
+REPO_RAW_URL="${REPO_RAW_URL:-https://github.com/Configurations/Proxmox/raw/main/LXC}"
+LOKI_URL="${LOKI_URL:-}"
+PROM_URL="${PROM_URL:-}"
+KOMODO_ADDRESS="${KOMODO_ADDRESS:-}"
+KOMODO_SERVER_NAME="${KOMODO_SERVER_NAME:-}"
+KOMODO_ONBOARDING_KEY="${KOMODO_ONBOARDING_KEY:-}"
+MODULE="${MODULE:-}"
+ROLE="${ROLE:-}"
+ALLOY_HOSTNAME="${ALLOY_HOSTNAME:-}"
+STRICT_CHECKS="${STRICT_CHECKS:-0}"
+
 # Etat capture (pour JSON final)
 CONF_BACKUP_PATH=""
 DOCKER_HELLO_OK=0
@@ -147,6 +229,13 @@ JOIN_NEW_STATE=""
 JOIN_NEW_ROLE=""
 JOIN_NODE_ID=""
 ADVERTISE_ADDR_USED=""
+APPS_FAILED=0
+ALLOY_OK=0
+ALLOY_HOST_LABEL=""
+METRICS_OK=0
+METRICS_HOST_LABEL=""
+PERIPHERY_OK=0
+PERIPHERY_SERVER_LABEL=""
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Parsing des arguments
@@ -158,6 +247,7 @@ JOIN_SWARM=0
 JOIN_AS_MANAGER=0
 JOIN_MANAGER_IP=""
 JOIN_TOKEN=""
+APPS=()
 ARGS=()
 
 while [ $# -gt 0 ]; do
@@ -169,6 +259,7 @@ while [ $# -gt 0 ]; do
         --as-manager)   JOIN_AS_MANAGER=1 ;;
         --manager-ip)   JOIN_MANAGER_IP="${2:-}"; shift ;;
         --token)        JOIN_TOKEN="${2:-}"; shift ;;
+        --app)          APPS+=("${2:-}"); shift ;;
         *)              ARGS+=("$1") ;;
     esac
     shift
@@ -193,6 +284,23 @@ if [ "${JOIN_SWARM}" -eq 1 ]; then
     fi
 fi
 
+# Validation des apps demandees (--app). Les parametres manquants sont
+# demandes interactivement plus bas, une fois le CTID connu.
+for app in "${APPS[@]}"; do
+    case "${app}" in
+        alloy|alloy-metrics) : ;;
+        periphery)
+            if [ "${DOCKER_MODE}" -eq 0 ]; then
+                fail "--app periphery requiert Docker" \
+                     "Ajoutez --docker (le periphery tourne en container)"
+            fi
+            ;;
+        *)
+            fail "App inconnue : '${app}'" "Apps supportees : ${SUPPORTED_APPS}"
+            ;;
+    esac
+done
+
 CTID="${1:-}"
 CT_NAME_RAW="${2:-agflow-docker}"
 CT_NAME=$(echo "${CT_NAME_RAW}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g' | sed 's/--*/-/g' | sed 's/^-//;s/-$//')
@@ -209,6 +317,11 @@ Flags :
       --manager-ip <IP>     IP du manager (obligatoire avec --join-swarm)
       --token <TOKEN>       Token de join (obligatoire avec --join-swarm)
       --as-manager          Rejoindre comme manager (defaut : worker)
+  --app <nom>               Deploie une app apres creation (repetable, en serie)
+                            Apps : alloy (logs -> Loki ; requiert LOKI_URL),
+                            alloy-metrics (metriques ; requiert PROM_URL),
+                            periphery (agent Komodo ; requiert KOMODO_ADDRESS
+                            et --docker). Options : MODULE/ROLE
 
 Sans flag : LXC nu (pas de Docker, pas de Swarm).
 
@@ -219,6 +332,45 @@ USAGE
 fi
 
 CONF="/etc/pve/lxc/${CTID}.conf"
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PARAMETRES DES APPS : demande interactive des valeurs manquantes
+# ══════════════════════════════════════════════════════════════════════════════
+# Chaque variable deja fournie en environnement n'est PAS redemandee.
+# Sans TTY (pipeline, manifest), une variable requise manquante = echec
+# immediat, avant toute creation.
+if [ ${#APPS[@]} -gt 0 ]; then
+    NEED_ALLOY_LABELS=0
+    echo "==========================================="
+    echo "  Parametres des apps (${APPS[*]})"
+    echo "==========================================="
+    for app in "${APPS[@]}"; do
+        case "${app}" in
+            alloy)
+                echo "  App alloy (logs -> Loki) :"
+                prompt_var LOKI_URL "Endpoint Loki (ex : http://192.168.10.116:3100/loki/api/v1/push)" "" 1
+                NEED_ALLOY_LABELS=1
+                ;;
+            alloy-metrics)
+                echo "  App alloy-metrics (metriques -> Prometheus/Mimir) :"
+                prompt_var PROM_URL "Endpoint remote_write (ex : http://192.168.10.116:9090/api/v1/write)" "" 1
+                NEED_ALLOY_LABELS=1
+                ;;
+            periphery)
+                echo "  App periphery (agent Komodo) :"
+                prompt_var KOMODO_ADDRESS "Adresse du Core Komodo (ex : https://komodo.example.org)" "" 1
+                prompt_var KOMODO_SERVER_NAME "Nom du Server Komodo" "lxc${CTID}" 0
+                prompt_var KOMODO_ONBOARDING_KEY "Onboarding key (vide si le Server existe deja)" "" 0
+                ;;
+        esac
+    done
+    if [ "${NEED_ALLOY_LABELS}" -eq 1 ]; then
+        echo "  Labels communs logs/metriques :"
+        prompt_var MODULE "Label module (vide = none)" "" 0
+        prompt_var ROLE "Label role (vide = none)" "" 0
+    fi
+    echo ""
+fi
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TABLEAU DE BORD STORAGES + SELECTION AUTOMATIQUE
@@ -416,6 +568,7 @@ fi
 [ "${SWARM_MODE}" -eq 1 ] && echo "  Swarm-ready: ACTIVE"
 [ "${INIT_SWARM}" -eq 1 ] && echo "  Init-Swarm : ACTIVE"
 [ "${JOIN_SWARM}" -eq 1 ] && echo "  Join-Swarm : ACTIVE (manager=${JOIN_MANAGER_IP})"
+[ ${#APPS[@]} -gt 0 ] && echo "  Apps       : ${APPS[*]}"
 echo "==========================================="
 echo ""
 
@@ -886,8 +1039,9 @@ echo '  -> sudo NOPASSWD configure'
 
 # ══════════════════════════════════════════════════════════════════════════════
 # INSTALLATION DOCKER (si --docker)
-# Le contenu de 01-install-docker.sh est inline ci-dessous, sans la duplication
-# de openssh-server / apt update / unattended-upgrades (deja faits ci-dessus).
+# Installation inline : repository officiel Docker, daemon.json, verification
+# espace disque. openssh-server / apt update / unattended-upgrades sont deja
+# faits ci-dessus.
 # ══════════════════════════════════════════════════════════════════════════════
 if [ "${DOCKER_MODE}" -eq 1 ]; then
     echo ""
@@ -1249,6 +1403,220 @@ if [ "${JOIN_SWARM}" -eq 1 ]; then
 fi
 
 # ══════════════════════════════════════════════════════════════════════════════
+# DEPLOIEMENT DES APPS (si --app)
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Recupere un fichier du repo : en local (SCRIPT_DIR) d'abord, sinon GitHub.
+fetch_app_file() {
+    local rel_path="$1"
+    local dest="$2"
+    if [ -n "${SCRIPT_DIR}" ] && [ -f "${SCRIPT_DIR}/${rel_path}" ]; then
+        cp "${SCRIPT_DIR}/${rel_path}" "${dest}"
+    else
+        wget -qLO "${dest}" "${REPO_RAW_URL}/${rel_path}" && [ -s "${dest}" ]
+    fi
+}
+
+# App alloy (v3) : collecteur de logs Docker + journald -> Loki.
+# Labels : host=${ALLOY_HOSTNAME:-lxc<CTID>}, module=${MODULE}, role=${ROLE}.
+deploy_app_alloy() {
+    echo ""
+    echo "==========================================="
+    echo "  App : alloy (collecteur de logs)"
+    echo "==========================================="
+    ALLOY_HOST_LABEL="${ALLOY_HOSTNAME:-lxc${CTID}}"
+    echo "  LOKI_URL : ${LOKI_URL}"
+    echo "  HOSTNAME : ${ALLOY_HOST_LABEL}"
+    echo "  MODULE   : ${MODULE:-none}"
+    echo "  ROLE     : ${ROLE:-none}"
+    echo ""
+
+    local work_dir f
+    work_dir="$(mktemp -d /tmp/alloy-files.XXXXXX)"
+
+    echo "  [1/3] Recuperation des fichiers Alloy..."
+    for f in 03-install-alloy.sh alloy-agent/config.alloy \
+             alloy-agent/config-journald-only.alloy alloy-agent/docker-compose.yml; do
+        if ! fetch_app_file "${f}" "${work_dir}/$(basename "${f}")"; then
+            echo "  [!] Impossible de recuperer ${f} (ni local, ni ${REPO_RAW_URL})"
+            rm -rf "${work_dir}"
+            return 1
+        fi
+    done
+    echo "  -> OK"
+
+    echo "  [2/3] Copie des fichiers dans le LXC..."
+    if ! pct exec "${CTID}" -- bash -c "rm -rf /tmp/alloy-agent && mkdir -p /tmp/alloy-agent"; then
+        rm -rf "${work_dir}"
+        return 1
+    fi
+    for f in config.alloy config-journald-only.alloy docker-compose.yml; do
+        if ! pct push "${CTID}" "${work_dir}/${f}" "/tmp/alloy-agent/${f}"; then
+            echo "  [!] Echec pct push ${f}"
+            rm -rf "${work_dir}"
+            return 1
+        fi
+    done
+    if ! pct push "${CTID}" "${work_dir}/03-install-alloy.sh" /root/03-install-alloy.sh; then
+        echo "  [!] Echec pct push 03-install-alloy.sh"
+        rm -rf "${work_dir}"
+        return 1
+    fi
+    pct exec "${CTID}" -- chmod +x /root/03-install-alloy.sh
+    rm -rf "${work_dir}"
+    echo "  -> OK"
+
+    echo "  [3/3] Installation Alloy dans le LXC..."
+    if pct exec "${CTID}" -- env \
+        LOKI_URL="${LOKI_URL}" \
+        HOSTNAME="${ALLOY_HOST_LABEL}" \
+        MODULE="${MODULE}" \
+        ROLE="${ROLE}" \
+        STRICT_CHECKS="${STRICT_CHECKS}" \
+        /root/03-install-alloy.sh; then
+        ALLOY_OK=1
+        echo "  -> App alloy deployee"
+    else
+        echo "  [!] Echec du deploiement de l'app alloy"
+        return 1
+    fi
+}
+
+# App alloy-metrics (v3) : metriques host (node exporter) + containers Docker
+# (cadvisor) -> remote_write Prometheus/Mimir.
+# Labels : host=${ALLOY_HOSTNAME:-lxc<CTID>}, module=${MODULE}, role=${ROLE}.
+deploy_app_alloy_metrics() {
+    echo ""
+    echo "==========================================="
+    echo "  App : alloy-metrics (collecteur de metriques)"
+    echo "==========================================="
+    METRICS_HOST_LABEL="${ALLOY_HOSTNAME:-lxc${CTID}}"
+    echo "  PROM_URL : ${PROM_URL}"
+    echo "  HOSTNAME : ${METRICS_HOST_LABEL}"
+    echo "  MODULE   : ${MODULE:-none}"
+    echo "  ROLE     : ${ROLE:-none}"
+    echo ""
+
+    local work_dir f
+    work_dir="$(mktemp -d /tmp/alloy-metrics-files.XXXXXX)"
+
+    echo "  [1/3] Recuperation des fichiers Alloy metriques..."
+    for f in 04-install-alloy-metrics.sh alloy-agent/config-metrics.alloy \
+             alloy-agent/config-metrics-nodocker.alloy alloy-agent/docker-compose-metrics.yml; do
+        if ! fetch_app_file "${f}" "${work_dir}/$(basename "${f}")"; then
+            echo "  [!] Impossible de recuperer ${f} (ni local, ni ${REPO_RAW_URL})"
+            rm -rf "${work_dir}"
+            return 1
+        fi
+    done
+    echo "  -> OK"
+
+    echo "  [2/3] Copie des fichiers dans le LXC..."
+    if ! pct exec "${CTID}" -- bash -c "rm -rf /tmp/alloy-metrics && mkdir -p /tmp/alloy-metrics"; then
+        rm -rf "${work_dir}"
+        return 1
+    fi
+    for f in config-metrics.alloy config-metrics-nodocker.alloy docker-compose-metrics.yml; do
+        if ! pct push "${CTID}" "${work_dir}/${f}" "/tmp/alloy-metrics/${f}"; then
+            echo "  [!] Echec pct push ${f}"
+            rm -rf "${work_dir}"
+            return 1
+        fi
+    done
+    if ! pct push "${CTID}" "${work_dir}/04-install-alloy-metrics.sh" /root/04-install-alloy-metrics.sh; then
+        echo "  [!] Echec pct push 04-install-alloy-metrics.sh"
+        rm -rf "${work_dir}"
+        return 1
+    fi
+    pct exec "${CTID}" -- chmod +x /root/04-install-alloy-metrics.sh
+    rm -rf "${work_dir}"
+    echo "  -> OK"
+
+    echo "  [3/3] Installation Alloy metriques dans le LXC..."
+    if pct exec "${CTID}" -- env \
+        PROM_URL="${PROM_URL}" \
+        HOSTNAME="${METRICS_HOST_LABEL}" \
+        MODULE="${MODULE}" \
+        ROLE="${ROLE}" \
+        STRICT_CHECKS="${STRICT_CHECKS}" \
+        /root/04-install-alloy-metrics.sh; then
+        METRICS_OK=1
+        echo "  -> App alloy-metrics deployee"
+    else
+        echo "  [!] Echec du deploiement de l'app alloy-metrics"
+        return 1
+    fi
+}
+
+# App periphery : agent Komodo Periphery (deploiement pilote par un Core
+# Komodo). Se connecte en sortie vers le Core. Requiert Docker.
+deploy_app_periphery() {
+    echo ""
+    echo "==========================================="
+    echo "  App : periphery (agent Komodo)"
+    echo "==========================================="
+    PERIPHERY_SERVER_LABEL="${KOMODO_SERVER_NAME:-lxc${CTID}}"
+    echo "  Core        : ${KOMODO_ADDRESS}"
+    echo "  Server name : ${PERIPHERY_SERVER_LABEL}"
+    echo "  Onboarding  : $([ -n "${KOMODO_ONBOARDING_KEY}" ] && echo "oui (key fournie)" || echo "non")"
+    echo ""
+
+    local work_dir f
+    work_dir="$(mktemp -d /tmp/periphery-files.XXXXXX)"
+
+    echo "  [1/3] Recuperation des fichiers periphery..."
+    for f in 05-install-komodo-periphery.sh komodo-periphery/docker-compose.yml; do
+        if ! fetch_app_file "${f}" "${work_dir}/$(basename "${f}")"; then
+            echo "  [!] Impossible de recuperer ${f} (ni local, ni ${REPO_RAW_URL})"
+            rm -rf "${work_dir}"
+            return 1
+        fi
+    done
+    echo "  -> OK"
+
+    echo "  [2/3] Copie des fichiers dans le LXC..."
+    if ! pct exec "${CTID}" -- bash -c "rm -rf /tmp/komodo-periphery && mkdir -p /tmp/komodo-periphery"; then
+        rm -rf "${work_dir}"
+        return 1
+    fi
+    if ! pct push "${CTID}" "${work_dir}/docker-compose.yml" /tmp/komodo-periphery/docker-compose.yml; then
+        echo "  [!] Echec pct push docker-compose.yml"
+        rm -rf "${work_dir}"
+        return 1
+    fi
+    if ! pct push "${CTID}" "${work_dir}/05-install-komodo-periphery.sh" /root/05-install-komodo-periphery.sh; then
+        echo "  [!] Echec pct push 05-install-komodo-periphery.sh"
+        rm -rf "${work_dir}"
+        return 1
+    fi
+    pct exec "${CTID}" -- chmod +x /root/05-install-komodo-periphery.sh
+    rm -rf "${work_dir}"
+    echo "  -> OK"
+
+    echo "  [3/3] Installation periphery dans le LXC..."
+    if pct exec "${CTID}" -- env \
+        KOMODO_ADDRESS="${KOMODO_ADDRESS}" \
+        KOMODO_SERVER_NAME="${PERIPHERY_SERVER_LABEL}" \
+        KOMODO_ONBOARDING_KEY="${KOMODO_ONBOARDING_KEY}" \
+        STRICT_CHECKS="${STRICT_CHECKS}" \
+        /root/05-install-komodo-periphery.sh; then
+        PERIPHERY_OK=1
+        echo "  -> App periphery deployee"
+    else
+        echo "  [!] Echec du deploiement de l'app periphery"
+        return 1
+    fi
+}
+
+for app in "${APPS[@]}"; do
+    case "${app}" in
+        alloy)         deploy_app_alloy || APPS_FAILED=1 ;;
+        alloy-metrics) deploy_app_alloy_metrics || APPS_FAILED=1 ;;
+        periphery)     deploy_app_periphery || APPS_FAILED=1 ;;
+    esac
+done
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Recuperation infos systeme (pour JSON)
 # ══════════════════════════════════════════════════════════════════════════════
 CT_IP=$(pct exec "${CTID}" -- bash -c "ip -4 addr show eth0 2>/dev/null | grep inet | awk '{print \$2}' | cut -d/ -f1 | head -1" 2>/dev/null || echo "")
@@ -1308,6 +1676,31 @@ fi
 if [ "${JOIN_SWARM}" -eq 1 ] && [ "${JOIN_SWARM_OK}" -eq 1 ]; then
     echo "  Swarm        : rejoint comme ${JOIN_NEW_ROLE} (manager=${JOIN_MANAGER_IP})"
 fi
+for app in "${APPS[@]}"; do
+    case "${app}" in
+        alloy)
+            if [ "${ALLOY_OK}" -eq 1 ]; then
+                echo "  App alloy    : OK (host=${ALLOY_HOST_LABEL} -> ${LOKI_URL})"
+            else
+                echo "  App alloy    : ECHEC"
+            fi
+            ;;
+        alloy-metrics)
+            if [ "${METRICS_OK}" -eq 1 ]; then
+                echo "  App metrics  : OK (host=${METRICS_HOST_LABEL} -> ${PROM_URL})"
+            else
+                echo "  App metrics  : ECHEC"
+            fi
+            ;;
+        periphery)
+            if [ "${PERIPHERY_OK}" -eq 1 ]; then
+                echo "  App periphery: OK (server=${PERIPHERY_SERVER_LABEL} -> ${KOMODO_ADDRESS})"
+            else
+                echo "  App periphery: ECHEC"
+            fi
+            ;;
+    esac
+done
 echo "==========================================="
 echo ""
 
@@ -1336,6 +1729,10 @@ fi
 if [ "${JOIN_SWARM}" -eq 1 ] && [ "${JOIN_SWARM_OK}" -eq 0 ]; then
     OVERALL_STATUS="failed"
     EXIT_CODE=1
+fi
+if [ "${APPS_FAILED}" -eq 1 ] && [ "${EXIT_CODE}" -eq 0 ]; then
+    OVERALL_STATUS="partial"
+    EXIT_CODE=2
 fi
 
 # ── Bloc machine (toujours present) ──────────────────────────────────────────
@@ -1487,6 +1884,42 @@ build_swarm_json() {
     printf '}'
 }
 
+# ── Bloc apps (si --app) ─────────────────────────────────────────────────────
+build_apps_json() {
+    local first=1
+    printf '['
+    for app in "${APPS[@]}"; do
+        [ ${first} -eq 1 ] || printf ','
+        first=0
+        case "${app}" in
+            alloy)
+                printf '{"name":"alloy","ok":%s,"hostname":"%s","loki_url":"%s","module":%s,"role":%s}' \
+                    "$([ "${ALLOY_OK}" -eq 1 ] && echo true || echo false)" \
+                    "$(json_escape "${ALLOY_HOST_LABEL}")" \
+                    "$(json_escape "${LOKI_URL}")" \
+                    "$(json_str_or_null "${MODULE}")" \
+                    "$(json_str_or_null "${ROLE}")"
+                ;;
+            alloy-metrics)
+                printf '{"name":"alloy-metrics","ok":%s,"hostname":"%s","prom_url":"%s","module":%s,"role":%s}' \
+                    "$([ "${METRICS_OK}" -eq 1 ] && echo true || echo false)" \
+                    "$(json_escape "${METRICS_HOST_LABEL}")" \
+                    "$(json_escape "${PROM_URL}")" \
+                    "$(json_str_or_null "${MODULE}")" \
+                    "$(json_str_or_null "${ROLE}")"
+                ;;
+            periphery)
+                printf '{"name":"periphery","ok":%s,"server_name":"%s","core_address":"%s","onboarding_key_used":%s}' \
+                    "$([ "${PERIPHERY_OK}" -eq 1 ] && echo true || echo false)" \
+                    "$(json_escape "${PERIPHERY_SERVER_LABEL}")" \
+                    "$(json_escape "${KOMODO_ADDRESS}")" \
+                    "$([ -n "${KOMODO_ONBOARDING_KEY}" ] && echo true || echo false)"
+                ;;
+        esac
+    done
+    printf ']'
+}
+
 # ── Composition finale ───────────────────────────────────────────────────────
 printf '{'
 printf '"status":"%s",' "${OVERALL_STATUS}"
@@ -1504,6 +1937,12 @@ if [ "${INIT_SWARM}" -eq 1 ] || [ "${JOIN_SWARM}" -eq 1 ]; then
     printf ','
     printf '"swarm":'
     build_swarm_json
+fi
+
+if [ ${#APPS[@]} -gt 0 ]; then
+    printf ','
+    printf '"apps":'
+    build_apps_json
 fi
 
 printf '}\n'
